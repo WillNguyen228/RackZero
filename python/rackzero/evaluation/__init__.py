@@ -260,6 +260,9 @@ def main(argv=None):
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                         help="override the checkpoint's config, e.g. --set search.simulations=64")
     parser.add_argument("--dictionary", help="override the lexicon path (fingerprint is checked)")
+    parser.add_argument("--worker-device", choices=("cpu", "cuda"), default="cpu",
+                        help="where each evaluation worker runs its network (cuda: batched "
+                             "lockstep rollouts on the GPU; one model copy per worker)")
     parser.add_argument("--quackle-seconds", type=int, default=5,
                         help="seconds per turn for the quackle-sim opponent (Quackle's "
                              "championship player; its tournament setting is 20)")
@@ -273,6 +276,7 @@ def main(argv=None):
         parser.error("--quackle-seconds must be 1..600")
     from rackzero.quackle import SIM_SECONDS_ENV
     os.environ[SIM_SECONDS_ENV] = str(args.quackle_seconds)   # read by spawned workers
+    os.environ["RACKZERO_WORKER_DEVICE"] = args.worker_device
     if args.opponent_checkpoint and not set(opponents) & {"neural", "search"}:
         parser.error("--opponent-checkpoint requires a neural or search opponent")
 

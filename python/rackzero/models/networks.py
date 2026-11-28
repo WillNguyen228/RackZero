@@ -532,6 +532,26 @@ class NetworkEvaluator:
             raise ValueError("This network has no Q head (model.q_head: false)")
         return q_outputs({k: v[0] for k, v in out.items()}, len(moves))
 
+    def predict_q_many(self, items):
+        """``predict_q`` for many (info, moves) pairs in one forward pass."""
+        from rackzero.features import pad_record
+        records = [encode_record(info, moves, belief_from_mean(info, None), len(moves))
+                   for info, moves in items]
+        width = max(len(r["cand_mask"]) for r in records)
+        out = self._run([pad_record(r, width) for r in records], policy=True)
+        if "q" not in out:
+            raise ValueError("This network has no Q head (model.q_head: false)")
+        return [q_outputs({k: v[i] for k, v in out.items()}, len(moves))
+                for i, (_, moves) in enumerate(items)]
+
+    def predict_margin_many(self, infos):
+        """Predicted final margin (points, player to move) for many positions at once."""
+        from scrabble_gym.environment import Move, ScoredMove
+        records = [encode_record(info, (ScoredMove(Move(), 0),), belief_from_mean(info, None), 1)
+                   for info in infos]
+        out = self._run(records, policy=False)
+        return [float(m) * 100 for m in out["margin"]]
+
     def predict_qwin(self, info, moves, belief_mean=None):
         """(policy probabilities, Q / 100, P(win) per candidate or None)."""
         record = encode_record(info, moves, belief_from_mean(info, belief_mean), len(moves))

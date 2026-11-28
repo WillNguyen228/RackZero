@@ -2,6 +2,7 @@
 Reanalyse, the mixed shortlist, and the Quackle warm start."""
 
 import importlib.util
+from dataclasses import replace
 from pathlib import Path
 import shutil
 import unittest
@@ -164,13 +165,15 @@ class GumbelTest(Quiet):
 
 @unittest.skipUnless(HAS_LEARNING, "Install the learning extra")
 class CrnTest(Quiet):
-    def run_search(self, seed=4, model=None, **changes):
+    def run_search(self, seed=4, model=None, eval_mode=False, **changes):
         game, info, moves = opening_position()
         simulator = Simulator(TinyLexicon().words)
         self.addCleanup(game.close)
         self.addCleanup(simulator.close)
         torch.manual_seed(0)
         evaluator = NetworkEvaluator(build_model(model or SMALL))
+        if eval_mode:   # batch norm on running statistics, as every production evaluator
+            evaluator.eval()
         config = SearchConfig(**{"simulations": 12, "candidates": 12,
                                  "root_selection": "crn", "crn_candidates": 4, **changes})
         return Search(simulator, evaluator, config, np.random.default_rng(seed)).run(info, moves)
@@ -239,6 +242,88 @@ class CrnTest(Quiet):
         self.assertEqual(one.selected, int(np.argmax(q)))
         with self.assertRaises(ValueError):
             SearchConfig(crn_shrink_tau=5.0, crn_leaf="q")
+
+    def test_one_tile_pre_endgame(self):
+        words = TinyLexicon().words
+        simulator = Simulator(words)
+        self.addCleanup(simulator.close)
+        torch.manual_seed(0)
+        evaluator = NetworkEvaluator(build_model(dict(SMALL, q_head=True))).eval()
+        config = SearchConfig(candidates=CANDIDATES, root_selection="q", peg_one=True,
+                              peg_candidates=3, peg_replies=2)
+        found = None
+        for seed in range(40):   # play greedy games until one has exactly one tile in the bag
+            game = Game(words, rng=np.random.default_rng(seed))
+            info = game.reset(seed=seed)
+            for _ in range(80):
+                if info.observation["bag_size"] == 1:
+                    found = game
+                    break
+                moves = game.legal_moves()
+                info, terminal, truncated = game.step(max(moves, key=lambda m: m.score).move)
+                if terminal or truncated:
+                    break
+            if found:
+                break
+            game.close()
+        self.assertIsNotNone(found, "no game reached one tile in the bag")
+        self.addCleanup(found.close)
+        result = Search(simulator, evaluator, config, np.random.default_rng(0)).run(
+            info, moves=found.legal_moves(), belief=found.belief)
+        searched = np.flatnonzero(result.visits)
+        self.assertTrue(1 <= len(searched) <= 3)
+        self.assertIn(result.selected, searched)
+        self.assertTrue(np.all((result.win[searched] >= 0) & (result.win[searched] <= 1)))
+        self.assertEqual(result.selected, int(searched[np.argmax(result.win[searched])])
+                         if len(set(result.win[searched])) == len(searched) else result.selected)
+        np.testing.assert_allclose(result.policy.sum(), 1.0)
+
+    def test_two_tile_pre_endgame(self):
+        words = TinyLexicon().words
+        simulator = Simulator(words)
+        self.addCleanup(simulator.close)
+        torch.manual_seed(0)
+        evaluator = NetworkEvaluator(build_model(dict(SMALL, q_head=True))).eval()
+        config = SearchConfig(candidates=CANDIDATES, root_selection="q", peg_one=True,
+                              peg_candidates=2, peg_replies=2, peg_max_bag=2)
+        found = None
+        for seed in range(60):
+            game = Game(words, rng=np.random.default_rng(seed))
+            info = game.reset(seed=seed)
+            for _ in range(80):
+                if info.observation["bag_size"] == 2:
+                    found = game
+                    break
+                moves = game.legal_moves()
+                info, terminal, truncated = game.step(max(moves, key=lambda m: m.score).move)
+                if terminal or truncated:
+                    break
+            if found:
+                break
+            game.close()
+        self.assertIsNotNone(found, "no game reached two tiles in the bag")
+        self.addCleanup(found.close)
+        result = Search(simulator, evaluator, config, np.random.default_rng(0)).run(
+            info, moves=found.legal_moves(), belief=found.belief)
+        searched = np.flatnonzero(result.visits)
+        self.assertTrue(1 <= len(searched) <= 2)
+        self.assertIn(result.selected, searched)
+        self.assertTrue(np.all((result.win[searched] >= 0) & (result.win[searched] <= 1)))
+        # With peg_max_bag 1 the same two-tile position is left to the 1-ply Q agent.
+        plain = Search(simulator, evaluator, replace(config, peg_max_bag=1),
+                       np.random.default_rng(0)).run(info, moves=found.legal_moves(),
+                                                     belief=found.belief)
+        self.assertEqual(int(plain.visits.sum()), 0)
+
+    def test_lockstep_rollouts_match_sequential(self):
+        for leaf, plies in (("qraw", 2), ("q", 3), ("marginraw", 2)):
+            changes = dict(model=dict(SMALL, q_head=True), crn_leaf=leaf, crn_plies=plies,
+                           crn_reply="q", simulations=12, crn_candidates=3, eval_mode=True)
+            together = self.run_search(crn_lockstep=True, **changes)
+            alone = self.run_search(crn_lockstep=False, **changes)
+            self.assertEqual(together.selected, alone.selected)
+            np.testing.assert_allclose(together.policy, alone.policy, atol=1e-5)
+            np.testing.assert_array_equal(together.visits, alone.visits)
 
 
 @unittest.skipUnless(HAS_LEARNING, "Install the learning extra")

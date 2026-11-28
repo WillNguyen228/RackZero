@@ -149,6 +149,138 @@ def _parse(lines: list[str], rack: str) -> list[tuple[tuple, float, int]]:
     return result
 
 
+def _across_if_single(board, r, c, word, offsets):
+    """A one-tile play forms words both ways; the Python generator lists it as its
+    across word whenever there is one (direction 0 is searched first). Quackle may
+    list the down word: rewrite it as the across word in that case."""
+    new = [i for i in range(len(word)) if not board[r + i, c]]
+    if len(new) != 1:
+        return r, c, 1, word, offsets
+    row, col = r + new[0], c
+    if not ((col > 0 and board[row, col - 1]) or (col < 14 and board[row, col + 1])):
+        return r, c, 1, word, offsets
+    start = col
+    while start > 0 and board[row, start - 1]:
+        start -= 1
+    end = col
+    while end < 14 and board[row, end + 1]:
+        end += 1
+    across = "".join(word[new[0]] if j == col else ALPHABET[int(board[row, j]) - 1]
+                     for j in range(start, end + 1))
+    return row, start, 0, across, ((col - start,) if offsets else ())
+
+
+class QuackleMoveGenerator:
+    """Rules only: every legal placement and its score from Quackle's C++ generator
+    (``quackle_bridge --movegen``), plus exchanges and the pass from the Python
+    generator, i.e. the same move set as ``rackzero.game.movegen.generate`` (tested)
+    several times faster. No Quackle evaluation is involved: placements come back
+    unranked, as data."""
+
+    def __init__(self, words: frozenset[str]):
+        if not quackle_available():
+            raise FileNotFoundError("Quackle is not built; run python -m scrabble_gym.quackle_build")
+        manifest = json.loads((_target() / "manifest.json").read_text(encoding="utf-8"))
+        self.root = _root()
+        self.executable = (self.root / manifest["executable"]).resolve()
+        self.dawg = lexicon_dawg(words)
+        self._process = None
+
+    def _start(self):
+        if self._process is None or self._process.poll() is not None:
+            self._process = subprocess.Popen(
+                [str(self.executable), str(self.dawg.relative_to(self.root)), "--serve", "--movegen"],
+                cwd=self.root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, text=True, encoding="utf-8", bufsize=1)
+        return self._process
+
+    def generate(self, board: np.ndarray, blanks: np.ndarray, rack_counts, bag_size: int):
+        from rackzero.game.movegen import tail_moves
+        cells = "".join("." if not board[r, c] else
+                        (ALPHABET[int(board[r, c]) - 1].lower() if blanks[r, c]
+                         else ALPHABET[int(board[r, c]) - 1])
+                        for r in range(15) for c in range(15))
+        counts = [int(x) for x in rack_counts]
+        rack = "".join(letter * n for letter, n in zip(ALPHABET, counts))
+        moves = []
+        if rack:
+            process = self._start()
+            process.stdin.write(f"{cells} {rack} {int(bag_size)}\n")
+            process.stdin.flush()
+            header = process.stdout.readline()
+            if not header.startswith("MOVES "):
+                raise RuntimeError(f"Quackle movegen: {header.strip()} {process.stdout.readline().strip()}")
+            empty = not np.any(board)
+            for _ in range(int(header.split()[1])):
+                r, c, d, word, b, score = process.stdout.readline().split()
+                offsets = () if b == "-" else tuple(int(x) for x in b.split(","))
+                r, c, d, score = int(r), int(c), int(d), int(score)
+                if d == 1 and not empty:
+                    r, c, d, word, offsets = _across_if_single(board, r, c, word, offsets)
+                moves.append(ScoredMove(Move("place", r, c, d, word, offsets), score))
+                if empty:   # Quackle lists one orientation of each opening; both are legal
+                    moves.append(ScoredMove(Move("place", c, r, 1 - d, word, offsets), score))
+            if process.stdout.readline().strip() != "END":
+                raise RuntimeError("Quackle movegen: malformed answer")
+        moves.extend(tail_moves(dict(zip(ALPHABET, counts)), int(bag_size)))
+        return tuple(moves)
+
+    def shortlist(self, board: np.ndarray, blanks: np.ndarray, rack_counts, bag_size: int,
+                  limit: int, mode: str):
+        """``rackzero.search.shortlist(generate(...), limit, ..., mode)`` computed in C++
+        (same rules; ties may break differently, placements being in a neutral order)."""
+        from rackzero.search import shortlist
+        if not np.any(board) or not int(np.sum(rack_counts)):
+            moves = self.generate(board, blanks, rack_counts, bag_size)
+            obs = {"rack": np.asarray(rack_counts, dtype=np.int64), "board": board}
+            return shortlist(moves, limit, obs, mode)
+        cells = "".join("." if not board[r, c] else
+                        (ALPHABET[int(board[r, c]) - 1].lower() if blanks[r, c]
+                         else ALPHABET[int(board[r, c]) - 1])
+                        for r in range(15) for c in range(15))
+        rack = "".join(letter * int(n) for letter, n in zip(ALPHABET, rack_counts))
+        process = self._start()
+        process.stdin.write(f"{cells} {rack} {int(bag_size)} {int(limit)} {mode}\n")
+        process.stdin.flush()
+        header = process.stdout.readline()
+        if not header.startswith("MOVES "):
+            raise RuntimeError(f"Quackle shortlist: {header.strip()} {process.stdout.readline().strip()}")
+        moves = []
+        for _ in range(int(header.split()[1])):
+            parts = process.stdout.readline().split()
+            if parts[0] == "P":
+                moves.append(ScoredMove(Move(), 0))
+            elif parts[0] == "E":
+                moves.append(ScoredMove(Move("exchange", exchange=parts[1]), 0))
+            else:
+                r, c, d, word, b, score = parts
+                offsets = () if b == "-" else tuple(int(x) for x in b.split(","))
+                r, c, d = int(r), int(c), int(d)
+                if d == 1:
+                    r, c, d, word, offsets = _across_if_single(board, r, c, word, offsets)
+                moves.append(ScoredMove(Move("place", r, c, d, word, offsets), int(score)))
+        if process.stdout.readline().strip() != "END":
+            raise RuntimeError("Quackle shortlist: malformed answer")
+        return tuple(moves)
+
+    def close(self):
+        if self._process is not None:
+            try:
+                self._process.stdin.close()
+                self._process.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                self._process.kill()
+                self._process.wait()
+            self._process.stdout.close()
+            self._process = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
 class QuackleEngine:
     """A persistent Quackle static-player (or, with ``sim_seconds``, championship
     player) process for one lexicon."""

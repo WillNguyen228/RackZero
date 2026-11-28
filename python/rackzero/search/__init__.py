@@ -12,7 +12,7 @@ from scrabble_gym.environment import ScoredMove
 
 METHODS = ("stochastic", "pimc", "ismcts", "belief", "neural_determinization")
 ROOT_SELECTIONS = ("puct", "gumbel", "crn", "q")
-CRN_LEAVES = ("value", "margin", "spread", "equity", "q", "qraw")
+CRN_LEAVES = ("value", "margin", "spread", "equity", "q", "qraw", "marginraw")
 SHORTLISTS = ("score", "mixed")
 
 
@@ -90,6 +90,23 @@ class SearchConfig:
     # candidate's mean then updates a prior centred on its Q with sd tau, weighted
     # by the mean's standard error (Bayesian shrinkage). 0 = plain mean (original).
     crn_shrink_tau: float = 0.0
+    # Advance all CRN rollouts together and batch each ply's network calls (same
+    # results as one rollout at a time; needs Q-agent replies and a q/qraw leaf).
+    crn_lockstep: bool = True
+    # Exact one-tile-in-the-bag pre-endgame (Macondo's "1-PEG"): with one tile left,
+    # every possible bag tile (weighted by how many are unseen) makes the rest a
+    # perfect-information endgame. Each of the peg_candidates best candidates by the
+    # Q agent's score is played on every such world; the opponent then picks its
+    # worst-for-us reply among its peg_replies best by Q, and both sides play out by
+    # the Q agent. Picks the highest win rate (ties: mean final spread).
+    peg_one: bool = False
+    peg_candidates: int = 10
+    peg_replies: int = 4
+    # peg_max_bag 2 extends it to two tiles in the bag: every possible pair (exact
+    # hypergeometric weights) fixes the opponent's rack; which of two different
+    # tiles is drawn first is averaged over two random draw orders (unbiased, not
+    # enumerated: the Java engine shuffles the bag from a seed).
+    peg_max_bag: int = 1
     # Opponent-rack inference: weight belief particles by "players keep good
     # tiles" (rackzero.belief.LeaveLikelihood) with this strength in 1/points;
     # 0 = every tile-consistent rack equally likely (the original).
@@ -114,8 +131,8 @@ class SearchConfig:
             raise ValueError("root_noise_fraction must be at most 1")
         if self.root_noise_fraction > 0 and self.root_noise_alpha <= 0:
             raise ValueError("root noise requires root_noise_alpha > 0")
-        if self.movegen not in ("fast", "reference"):
-            raise ValueError("movegen must be fast or reference")
+        if self.movegen not in ("fast", "reference", "quackle"):
+            raise ValueError("movegen must be fast, reference or quackle")
         if self.shortlist not in SHORTLISTS:
             raise ValueError(f"shortlist must be one of {SHORTLISTS}")
         if self.root_selection not in ROOT_SELECTIONS:
@@ -157,8 +174,16 @@ class SearchConfig:
         if (isinstance(self.crn_shrink_tau, bool) or not isinstance(self.crn_shrink_tau, (int, float))
                 or not math.isfinite(self.crn_shrink_tau) or self.crn_shrink_tau < 0):
             raise ValueError("crn_shrink_tau must be finite and nonnegative")
-        if self.crn_shrink_tau > 0 and self.crn_leaf != "qraw":
-            raise ValueError("crn_shrink_tau needs crn_leaf qraw (leaves in points)")
+        if not isinstance(self.peg_one, bool):
+            raise ValueError("peg_one must be true or false")
+        for name, low in (("peg_candidates", 1), ("peg_replies", 1), ("peg_max_bag", 1)):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < low:
+                raise ValueError(f"{name} must be an integer >= {low}")
+        if not isinstance(self.crn_lockstep, bool):
+            raise ValueError("crn_lockstep must be true or false")
+        if self.crn_shrink_tau > 0 and self.crn_leaf not in ("qraw", "marginraw"):
+            raise ValueError("crn_shrink_tau needs crn_leaf qraw or marginraw (leaves in points)")
         if self.crn_reply not in ("prior", "q"):
             raise ValueError("crn_reply must be prior or q")
         for name in ("gumbel_c_visit", "gumbel_c_scale", "gumbel_scale"):
@@ -348,7 +373,7 @@ class Search:
         if self.model is not None and self.config.method != "pimc":
             if hasattr(self.model, "predict_value"):
                 return self.model.predict_value(info)[0]
-            moves = self._shortlist(self.simulator.legal_moves(world, self.rng), info)
+            moves = self._legal_shortlist(world, self.rng, info)
             return self._prediction(info, moves)[1]
         obs = info.observation
         player = obs["player"]
@@ -356,6 +381,13 @@ class Search:
 
     def _shortlist(self, moves, info):
         return shortlist(moves, self.config.candidates, info.observation, self.config.shortlist)
+
+    def _legal_shortlist(self, world, rng, info):
+        """Shortlisted legal moves of a sampled world (``info`` is its observer's view)."""
+        if hasattr(self.simulator, "shortlisted_moves"):
+            return self.simulator.shortlisted_moves(world, rng, self.config.candidates,
+                                                    self.config.shortlist)
+        return self._shortlist(self.simulator.legal_moves(world, rng), info)
 
     def _simulate(self, world, root, depth, root_moves, root_mean, tree_id=None, forced=None):
         if world.terminal:
@@ -366,7 +398,7 @@ class Search:
             value = self._leaf_value(world, info)
             return value if player == root else -value
         moves = (root_moves if depth == 0 else
-                 self._shortlist(self.simulator.legal_moves(world, self.rng), info))
+                 self._legal_shortlist(world, self.rng, info))
         info_methods = self.config.method in ("ismcts", "belief")
         if info_methods and player != root:
             # Opponent cannot choose with knowledge of the root player's private rack.
@@ -464,9 +496,12 @@ class Search:
         return improved / improved.sum(), selected
 
     def _crn_leaf(self, world: World, root: int) -> float:
-        if world.terminal:
-            return self._terminal(world, root)
         leaf = self.config.crn_leaf
+        if world.terminal:
+            if leaf in ("qraw", "marginraw"):   # leaves in points / 100: the final spread, not +-1
+                scores = world.observation["scores"]
+                return float(scores[root] - scores[1 - root]) / 100
+            return self._terminal(world, root)
         if leaf in ("spread", "equity"):
             scores = world.observation["scores"]
             spread = float(scores[root] - scores[1 - root])
@@ -479,13 +514,18 @@ class Search:
             # would play here (leaf player's view); "qraw" keeps it in points / 100.
             obs = info.observation
             player = int(obs["player"])
-            moves = self._shortlist(self.simulator.legal_moves(world, self.rng), info)
+            moves = self._legal_shortlist(world, self.rng, info)
             score, q = self._q_pick(info, moves)
             spread = float(obs["scores"][player] - obs["scores"][1 - player])
             value = (spread + 100 * float(q[int(np.argmax(score))])) / 100
             if leaf == "q":
                 value = math.tanh(value)
             return value if player == root else -value
+        if leaf == "marginraw":
+            # The margin head's predicted final margin (points / 100): no maximum over
+            # noisy move values, so no optimistic bias toward positions with many options.
+            value = self.model.predict_value(info)[1] / 100
+            return value if info.observation["player"] == root else -value
         if leaf == "margin" and hasattr(self.model, "predict_value"):
             value = math.tanh(self.model.predict_value(info)[1] / 100)
         else:
@@ -514,11 +554,70 @@ class Search:
             if world.terminal:
                 break
             info = world.information()
-            replies = self._shortlist(self.simulator.legal_moves(world, rng), info)
+            replies = self._legal_shortlist(world, rng, info)
             world = self.simulator.step(world, replies[int(np.argmax(
                 self._q_pick(info, replies)[0]))].move, rng)
         scores = world.observation["scores"]
         return float(scores[root] - scores[1 - root])
+
+    def _peg_one(self, info, moves, mean, root) -> SearchResult:
+        """One tile in the bag: average every candidate's exact endgame outcome over
+        the possible last tiles (see SearchConfig.peg_one)."""
+        from rackzero.game import DISTRIBUTION, board_counts
+        c = self.config
+        obs = info.observation
+        unseen = DISTRIBUTION - board_counts(obs) - np.asarray(obs["rack"], dtype=np.int64)
+        score, root_q = self._q_pick(info, moves, mean)
+        candidates = np.argsort(-score, kind="stable")[:min(c.peg_candidates, len(moves))]
+        spread = float(obs["scores"][root] - obs["scores"][1 - root])
+        from itertools import combinations_with_replacement
+        from math import comb
+        size = int(obs["bag_size"])
+        types = np.flatnonzero(unseen)
+        total = comb(int(unseen.sum()), size)
+        worlds = []   # (bag counts, probability, draw-order seeds)
+        for chosen in combinations_with_replacement(types.tolist(), size):
+            bag = np.bincount(chosen, minlength=27)
+            if np.any(bag > unseen):
+                continue
+            weight = float(np.prod([comb(int(unseen[t]), int(bag[t])) for t in set(chosen)])) / total
+            worlds.append((bag, weight, (0,) if len(set(chosen)) == 1 else (0, 1)))
+        tiles = np.flatnonzero(unseen)   # number of bag worlds, reported as visits
+        win = np.zeros(len(moves))
+        finals = np.zeros(len(moves))
+        for i in candidates:
+            for bag, weight, seeds in worlds:
+                world = self.simulator.determinize(info, unseen - bag)
+                for seed in seeds:   # two random draw orders of two different tiles
+                    rng = np.random.default_rng(seed)
+                    after = self.simulator.step(world, moves[i].move, rng)
+                    if after.terminal:
+                        final = self._playout(after, root, rng)
+                    else:
+                        reply_info = after.information()
+                        replies = self._legal_shortlist(after, rng, reply_info)
+                        reply_score, _ = self._q_pick(reply_info, replies)
+                        top = np.argsort(-reply_score, kind="stable")[:c.peg_replies]
+                        final = min(self._playout(self.simulator.step(after, replies[j].move, rng),
+                                                  root, rng) for j in top)
+                    share = weight / len(seeds)
+                    finals[i] += share * final
+                    win[i] += share * ((final > 0) + 0.5 * (final == 0))
+        tiles = worlds
+        rank = np.full(len(moves), -np.inf)
+        rank[candidates] = win[candidates] * 1e4 + finals[candidates]
+        selected = int(np.argmax(rank))
+        q = np.asarray(root_q, dtype=np.float64).copy()
+        q[candidates] = (finals[candidates] - spread) / 100
+        z = np.where(np.isfinite(rank), (100 * q) / c.q_temperature, -np.inf)
+        policy = np.exp(z - z[np.isfinite(z)].max())
+        visits = np.zeros(len(moves), dtype=np.int64)
+        visits[candidates] = len(tiles)
+        win_out = np.full(len(moves), np.nan)
+        win_out[candidates] = win[candidates]
+        return SearchResult(moves, policy / policy.sum(), visits,
+                            float(np.clip(q[selected], -1, 1)), 0, selected, q,
+                            np.where(np.isnan(win_out), 0.0, win_out))
 
     def _endgame(self, info, moves, belief, root) -> SearchResult:
         """Bag empty: exact world; every candidate is played out (optionally after
@@ -533,7 +632,7 @@ class Search:
             after = self.simulator.step(world, move.move, rng)
             if c.endgame_replies and not after.terminal:
                 reply_info = after.information()
-                replies = self._shortlist(self.simulator.legal_moves(after, rng), reply_info)
+                replies = self._legal_shortlist(after, rng, reply_info)
                 score, _ = self._q_pick(reply_info, replies)
                 top = np.argsort(-score, kind="stable")[:c.endgame_replies]
                 finals[i] = min(self._playout(self.simulator.step(after, replies[j].move, rng),
@@ -558,9 +657,61 @@ class Search:
             if world.terminal:
                 break
             info = world.information()
-            replies = self._shortlist(self.simulator.legal_moves(world, rng), info)
+            replies = self._legal_shortlist(world, rng, info)
             world = self.simulator.step(world, replies[self._reply(info, replies)].move, rng)
         return self._crn_leaf(world, root)
+
+    def _lockstep_values(self, worlds, root, candidates, moves, seeds) -> np.ndarray:
+        """All (sample, candidate) rollouts of ``_crn_rollout`` advanced together, with
+        each ply's network calls batched; Q-agent replies and a q/qraw leaf only.
+        Same values as the sequential rollouts (same seeds, same moves)."""
+        c = self.config
+        jobs = [(s, j) for s in range(len(worlds)) for j in range(len(candidates))]
+        rngs = {job: np.random.default_rng(seeds[job[0]]) for job in jobs}
+        state = {(s, j): self.simulator.step(worlds[s], moves[candidates[j]].move, rngs[(s, j)])
+                 for s, j in jobs}
+
+        def batch(active):
+            infos = [state[job].information() for job in active]
+            lists = [self._legal_shortlist(state[job], rngs[job], info)
+                     for job, info in zip(active, infos)]
+            return infos, lists, self.model.predict_q_many(list(zip(infos, lists)))
+
+        for _ in range(c.crn_plies - 1):
+            active = [job for job in jobs if not state[job].terminal]
+            if not active:
+                break
+            _, lists, outputs = batch(active)
+            for job, replies, (prior, q) in zip(active, lists, outputs):
+                q = np.asarray(q, dtype=np.float64)
+                score = (c.q_prior_weight * np.log(np.maximum(np.asarray(prior, dtype=np.float64), 1e-12))
+                         + 100 * q / c.q_temperature)
+                state[job] = self.simulator.step(state[job], replies[int(np.argmax(score))].move, rngs[job])
+        values = np.zeros((len(worlds), len(candidates)))
+        active = [job for job in jobs if not state[job].terminal]
+        for job in jobs:
+            if state[job].terminal:
+                values[job] = self._crn_leaf(state[job], root)
+        if active and c.crn_leaf == "marginraw":
+            infos = [state[job].information() for job in active]
+            for job, info, margin in zip(active, infos, self.model.predict_margin_many(infos)):
+                value = margin / 100
+                values[job] = value if int(info.observation["player"]) == root else -value
+            return values
+        if active:
+            infos, _, outputs = batch(active)
+            for job, info, (prior, q) in zip(active, infos, outputs):
+                q = np.asarray(q, dtype=np.float64)
+                score = (c.q_prior_weight * np.log(np.maximum(np.asarray(prior, dtype=np.float64), 1e-12))
+                         + 100 * q / c.q_temperature)
+                obs = info.observation
+                player = int(obs["player"])
+                value = (float(obs["scores"][player] - obs["scores"][1 - player])
+                         + 100 * float(q[int(np.argmax(score))])) / 100
+                if c.crn_leaf == "q":
+                    value = math.tanh(value)
+                values[job] = value if player == root else -value
+        return values
 
     def _crn(self, info, moves, mean, belief, root) -> SearchResult:
         """Paired comparison of the prior's top candidates on common sampled worlds."""
@@ -583,13 +734,21 @@ class Search:
         visits = np.zeros(len(moves), dtype=np.int64)
         totals = np.zeros(len(moves))
         values = np.zeros((samples, len(candidates)))
+        lockstep = (c.crn_lockstep and c.crn_reply == "q" and c.crn_leaf in ("q", "qraw", "marginraw")
+                    and hasattr(self.model, "predict_q_many")
+                    and (c.crn_leaf != "marginraw" or hasattr(self.model, "predict_margin_many")))
+        worlds, seeds = [], []
         for s in range(samples):
-            world = self.simulator.determinize(info, belief.sample())
-            seed = int(self.rng.integers(0, 2**63 - 1))
-            for j, action in enumerate(candidates):
-                values[s, j] = self._crn_rollout(world, root, moves[action], seed)
-                totals[action] += values[s, j]
-                visits[action] += 1
+            worlds.append(self.simulator.determinize(info, belief.sample()))
+            seeds.append(int(self.rng.integers(0, 2**63 - 1)))
+            if not lockstep:
+                for j, action in enumerate(candidates):
+                    values[s, j] = self._crn_rollout(worlds[s], root, moves[action], seeds[s])
+        if lockstep:
+            values = self._lockstep_values(worlds, root, candidates, moves, seeds)
+        for j, action in enumerate(candidates):
+            totals[action] += values[:, j].sum()
+            visits[action] += samples
         visited = visits > 0
         q = np.where(visited, totals / np.maximum(1, visits), 0.0)
         selected = int(candidates[int(np.argmax(q[candidates]))])
@@ -674,6 +833,9 @@ class Search:
         bag = int(info.observation["bag_size"])
         if config.endgame_playout and bag == 0 and len(moves) > 1 and self.model is not None:
             return self._endgame(info, moves, belief, root)
+        if (config.peg_one and 1 <= bag <= config.peg_max_bag and len(moves) > 1
+                and self.model is not None):
+            return self._peg_one(info, moves, mean, root)
         if config.root_selection == "q":
             if 0 < bag <= config.crn_bag and len(moves) > 1:
                 return self._crn(info, moves, mean, belief, root)

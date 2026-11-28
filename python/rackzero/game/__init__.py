@@ -104,11 +104,15 @@ class Game:
     def __init__(self, words: frozenset[str], max_turns: int = 200,
                  particles: int = 32, rng: np.random.Generator | None = None,
                  belief_likelihood=None, movegen: str = "reference"):
-        if movegen not in ("fast", "reference"):
-            raise ValueError("movegen must be fast or reference")
+        if movegen not in ("fast", "reference", "quackle"):
+            raise ValueError("movegen must be fast, reference or quackle")
         self._env = ScrabbleEnv(words=words, max_turns=max_turns)
         self._movegen = movegen
         self._board_cache = None
+        self._quackle_movegen = None
+        if movegen == "quackle":
+            from rackzero.quackle import QuackleMoveGenerator
+            self._quackle_movegen = QuackleMoveGenerator(self._env.words)
         if movegen == "fast":
             from rackzero.game.movegen import BoardCache
             self._board_cache = BoardCache(self._env.words, *premium_multipliers())
@@ -157,8 +161,11 @@ class Game:
     def legal_moves(self) -> tuple[ScoredMove, ...]:
         if self._movegen == "reference":
             return self._env.legal_moves()
-        from rackzero.game.movegen import generate
         obs = self._env._observation()
+        if self._quackle_movegen is not None:
+            return self._quackle_movegen.generate(obs["board"], obs["board_blanks"], obs["rack"],
+                                                  int(obs["bag_size"]))
+        from rackzero.game.movegen import generate
         return generate(obs["board"], obs["board_blanks"], obs["rack"], int(obs["bag_size"]),
                         self._env._trie, self._board_cache)
 
@@ -177,6 +184,8 @@ class Game:
         return self.information(), terminal, truncated
 
     def close(self):
+        if self._quackle_movegen is not None:
+            self._quackle_movegen.close()
         self._env.close()
 
 
@@ -227,7 +236,7 @@ class World:
 class Simulator:
     """Has a lexicon and rules, but no reference to the live Game or its hidden tiles."""
 
-    MOVEGENS = ("fast", "reference")
+    MOVEGENS = ("fast", "reference", "quackle")
 
     def __init__(self, words: frozenset[str], max_turns: int = 200, movegen: str = "fast"):
         if movegen not in self.MOVEGENS:
@@ -240,6 +249,10 @@ class Simulator:
                       "step_calls": 0, "step_seconds": 0.0}
         from rackzero.game.movegen import BoardCache
         self._board_cache = BoardCache(self._template.words, self._letter_mult, self._word_mult)
+        self._quackle_movegen = None
+        if movegen == "quackle":
+            from rackzero.quackle import QuackleMoveGenerator
+            self._quackle_movegen = QuackleMoveGenerator(self._template.words)
 
     def determinize(self, info: InformationState, opponent: np.ndarray) -> World:
         obs = info.observation
@@ -287,11 +300,32 @@ class Simulator:
         start = time.perf_counter()
         if self.movegen == "reference":
             moves = self._environment(world, rng).legal_moves()
+        elif self._quackle_movegen is not None:
+            obs = world.observation
+            moves = self._quackle_movegen.generate(obs["board"], obs["board_blanks"],
+                                                   world.racks[int(obs["player"])], int(obs["bag_size"]))
         else:
             from rackzero.game.movegen import generate
             obs = world.observation
             moves = generate(obs["board"], obs["board_blanks"], world.racks[int(obs["player"])],
                              int(obs["bag_size"]), self._template._trie, self._board_cache)
+        self.stats["movegen_calls"] += 1
+        self.stats["movegen_seconds"] += time.perf_counter() - start
+        return moves
+
+    def shortlisted_moves(self, world: World, rng: np.random.Generator, limit: int,
+                          mode: str) -> tuple[ScoredMove, ...]:
+        """``shortlist(legal_moves(world), limit, ...)``; with the quackle generator the
+        shortlist is computed in C++ and only its moves cross into Python."""
+        if self._quackle_movegen is None or world.terminal:
+            from rackzero.search import shortlist
+            return shortlist(self.legal_moves(world, rng), limit,
+                             world.information().observation, mode)
+        start = time.perf_counter()
+        obs = world.observation
+        moves = self._quackle_movegen.shortlist(obs["board"], obs["board_blanks"],
+                                                world.racks[int(obs["player"])],
+                                                int(obs["bag_size"]), limit, mode)
         self.stats["movegen_calls"] += 1
         self.stats["movegen_seconds"] += time.perf_counter() - start
         return moves
@@ -317,4 +351,6 @@ class Simulator:
                      terminal)
 
     def close(self):
+        if self._quackle_movegen is not None:
+            self._quackle_movegen.close()
         self._template.close()

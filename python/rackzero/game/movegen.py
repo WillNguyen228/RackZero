@@ -184,6 +184,14 @@ def generate(board: np.ndarray, blanks: np.ndarray, rack_counts: np.ndarray, bag
                     if cells[j][3]:
                         walk(cells, line_index, start, trie, "", (), [], False, start, 0, 1, 0)
                         break
+    moves.extend(tail_moves(rack, bag_size))
+    return tuple(moves)
+
+
+def tail_moves(rack, bag_size: int) -> list[ScoredMove]:
+    """Every exchange (bag >= 7) and the pass, in the reference order; ``rack`` maps
+    letters (and "?") to counts."""
+    moves = []
     if bag_size >= RACK_SIZE:
         tiles = [t for t in ALPHABET if rack[t]]
         for amounts in product(*(range(rack[t] + 1) for t in tiles)):
@@ -191,4 +199,4 @@ def generate(board: np.ndarray, blanks: np.ndarray, rack_counts: np.ndarray, bag
             if exchange:
                 moves.append(ScoredMove(Move("exchange", exchange=exchange), 0))
     moves.append(ScoredMove(Move(), 0))
-    return tuple(moves)
+    return moves

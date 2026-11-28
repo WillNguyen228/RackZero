@@ -95,9 +95,13 @@ class WorkerContext:
             if self.client is not None:
                 evaluator = RemoteEvaluator(self.client, ref.tag)
             else:
+                import os
                 from rackzero.checkpoints import load_model_file
                 from rackzero.models.networks import NetworkEvaluator
-                evaluator = NetworkEvaluator(load_model_file(ref.path), "cpu")
+                # RACKZERO_WORKER_DEVICE=cuda (evaluate.py --worker-device): each worker
+                # keeps its own copy on the GPU, so batched rollout evaluations are cheap.
+                device = os.environ.get("RACKZERO_WORKER_DEVICE", "cpu")
+                evaluator = NetworkEvaluator(load_model_file(ref.path, device), device)
             if len(self._models) >= 3:
                 self._models.pop(next(iter(self._models)))
             self._models[ref.tag] = evaluator

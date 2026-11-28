@@ -24,6 +24,12 @@
 #
 # Smoke test (a few minutes): add --export=...,ITERS=2,GAMES=64,STEPS=20,CKPT=1,NAME=tdxsmoke
 #
+# MOVEGEN=quackle: list legal moves with Quackle's C++ generator (exactly the same
+# moves, rules only; ~1.7x faster self-play). Needs the bridge built:
+#   git clone https://github.com/quackle/quackle third_party/quackle && python -m scrabble_gym.quackle_build
+# A running run can switch on resume:
+#   ... tdx.sbatch --resume runs/tdx-<date> --set search.movegen=quackle --allow-config-change
+#
 #SBATCH --job-name=rackzero-tdx
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
@@ -57,7 +63,7 @@ exec python train.py --config configs/gpu.yaml --set name=$NAME --set output_roo
   --set search.candidates=32 --set search.shortlist=mixed --set search.root_selection=q \
   --set search.q_prior_weight=0.0 --set search.q_temperature=2.0 --set search.root_noise_fraction=0 \
   --set search.endgame_playout=true --set search.endgame_replies=2 \
-  --set search.crn_bag=0 \
+  --set search.crn_bag=0 --set search.movegen=${MOVEGEN:-fast} \
   --set selfplay.workers=$WORKERS --set selfplay.inference=local \
   --set selfplay.games_per_iteration=$GAMES \
   --set selfplay.full_search_probability=1.0 --set selfplay.luck_samples=8 \
