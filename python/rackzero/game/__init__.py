@@ -350,7 +350,35 @@ class Simulator:
                      world.history + (public_event(before, move, detail["move_score"]),),
                      terminal)
 
+    def solve_endgame(self, world: World, width: int, depth: int, nodes: int):
+        """Exact-information endgame (bag empty): (value for the side to move as final
+        spread change from now, best move, depth reached, exact), by the C++ solver."""
+        if getattr(self, "_solver", None) is None:
+            from rackzero.quackle import QuackleMoveGenerator
+            self._solver = self._quackle_movegen or QuackleMoveGenerator(self._template.words)
+        obs = world.observation
+        player = int(obs["player"])
+        return self._solver.solve_endgame(
+            obs["board"], obs["board_blanks"], world.racks[player], world.racks[1 - player],
+            int(obs["scoreless_turns"]), width, depth, nodes)
+
+    def leave_values(self, observation: dict, moves) -> np.ndarray:
+        """Quackle's static leave value (equity - score) for each move; moves outside
+        Quackle's top 1000 get the lowest value found."""
+        if getattr(self, "_leaves", None) is None:
+            from rackzero.quackle import QuackleEngine
+            self._leaves = QuackleEngine(self._template.words, top=1000)
+        from rackzero.quackle import move_key
+        board = observation["board"]
+        found = {key: equity - score for key, equity, score in self._leaves.ranked(observation)}
+        floor = min(found.values()) if found else 0.0
+        return np.array([found.get(move_key(board, m.move), floor) for m in moves], dtype=np.float64)
+
     def close(self):
+        if getattr(self, "_leaves", None) is not None:
+            self._leaves.close()
         if self._quackle_movegen is not None:
             self._quackle_movegen.close()
+        if getattr(self, "_solver", None) is not None and self._solver is not self._quackle_movegen:
+            self._solver.close()
         self._template.close()

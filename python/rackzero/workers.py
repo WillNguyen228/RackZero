@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import asdict, dataclass, replace
+import os
 import itertools
 import multiprocessing
 import queue
@@ -87,6 +88,16 @@ class WorkerContext:
                 self._quackle.close()
             self._quackle = QuackleEngine(self.words, top=top, sim_seconds=sim_seconds)
         return self._quackle
+
+    def macondo(self, bot: str):
+        """This worker's Macondo bridge process (started on first use)."""
+        current = getattr(self, "_macondo", None)
+        if current is None or current.bot != bot:
+            from rackzero.macondo import MacondoEngine
+            if current is not None:
+                current.close()
+            self._macondo = MacondoEngine(bot, seed=os.getpid())
+        return self._macondo
 
     def evaluator(self, ref: ModelRef | None):
         if ref is None:
@@ -439,6 +450,13 @@ def _quackle_for(ctx: WorkerContext, opponent: str):
     if opponent == "quackle-sim":
         from rackzero.quackle import sim_seconds_from_env
         return ctx.quackle(sim_seconds=sim_seconds_from_env())
+    if opponent in ("macondo", "macondo-sim"):
+        return ctx.macondo("simming" if opponent == "macondo-sim" else "hasty")
+    if opponent == "magpie":
+        if getattr(ctx, "_magpie", None) is None:
+            from rackzero.magpie import MagpieEngine
+            ctx._magpie = MagpieEngine(seed=os.getpid())
+        return ctx._magpie
     return None
 
 

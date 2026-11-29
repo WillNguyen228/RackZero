@@ -39,6 +39,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "alphabetparameters.h"
@@ -427,6 +428,251 @@ bool solve(std::istream& in, std::ostream& out, Quackle::DataManager& data, int 
     return true;
 }
 
+
+// ---------------------------------------------------------------------------
+// Endgame solver (bag empty, both racks known): negamax alpha-beta over
+// RackZero's rules (going out: + 2x the opponent's rack points; six scoreless
+// turns: each side loses its own rack points), iterative deepening with a node
+// budget. Each node searches its `width` best placements by an ordering key
+// (score, plus the out bonus, plus 2 per tile played) and the pass; at the depth
+// limit both sides play their highest-key placement to the end (greedy).
+// Request: SOLVE <cells> <mover rack> <opponent rack|-> <scoreless turns> <width> <depth> <nodes>
+// Answer: "BEST <value> <depth reached> <nodes>" and the best move as one
+// --movegen line (or "P"); value = final spread change from now, mover's view.
+struct EgState {
+    Quackle::Board board;
+    Quackle::Rack rack[2];
+    int toMove;
+    int scoreless;
+};
+
+struct EgSolver {
+    Quackle::DataManager& data;
+    Quackle::GamePosition base;
+    int width = 12;
+    long nodes = 0, budget = 0;
+    bool aborted = false;
+    long greedyCalls = 0, truncations = 0;   // per iteration: zero = this depth was exact
+
+    struct Child { Quackle::Move move; double key; bool out; };
+    struct Entry { int depth; double value; int flag; int bestIdx; };   // flag 0 exact 1 lower 2 upper
+    std::unordered_map<std::string, std::vector<Child>> moveCache;
+    std::unordered_map<std::string, Entry> table;
+
+    static std::string rackKey(const Quackle::Rack& rack) {
+        const auto& t = rack.tiles();
+        std::string k(t.begin(), t.end());
+        std::sort(k.begin(), k.end());
+        return k;
+    }
+    static std::string boardKey(const Quackle::Board& board) {
+        std::string k(225, '\0');
+        for (int r = 0; r < 15; ++r)
+            for (int c = 0; c < 15; ++c) k[r * 15 + c] = static_cast<char>(board.letter(r, c));
+        return k;
+    }
+    std::string stateKey(const EgState& st) {
+        return boardKey(st.board) + rackKey(st.rack[0]) + '|' + rackKey(st.rack[1])
+               + static_cast<char>('0' + st.toMove) + static_cast<char>('0' + st.scoreless);
+    }
+
+    const std::vector<Child>& children(const EgState& st) {
+        std::string key = boardKey(st.board) + rackKey(st.rack[st.toMove]) + '|'
+                          + rackKey(st.rack[1 - st.toMove]);
+        auto found = moveCache.find(key);
+        if (found != moveCache.end()) return found->second;
+        Quackle::GamePosition pos(base);
+        pos.setBoard(st.board);
+        pos.setCurrentPlayerRack(st.rack[st.toMove], false);
+        Quackle::Generator gen(pos);
+        gen.kibitz(1000000, Quackle::Generator::CannotExchange);
+        std::vector<Child> list;
+        int oppPoints = st.rack[1 - st.toMove].score();
+        int size = static_cast<int>(st.rack[st.toMove].tiles().size());
+        for (const auto& move : gen.kibitzList()) {
+            if (move.action != Quackle::Move::Place) continue;
+            int used = static_cast<int>(move.usedTiles().size());
+            bool out = used == size;
+            list.push_back({move, move.score + (out ? 2.0 * oppPoints : 0.0) + 2.0 * used, out});
+        }
+        std::stable_sort(list.begin(), list.end(), [](const Child& a, const Child& b) { return a.key > b.key; });
+        return moveCache.emplace(key, std::move(list)).first->second;
+    }
+
+    EgState play(const EgState& st, const Quackle::Move& move) {
+        EgState next = st;
+        Quackle::GamePosition pos(base);
+        pos.setBoard(st.board);
+        pos.setCurrentPlayerRack(st.rack[st.toMove], false);
+        Quackle::Generator gen(pos);
+        gen.makeMove(move, true);
+        next.board = gen.position().board();
+        next.rack[st.toMove] = st.rack[st.toMove] - move;
+        next.scoreless = move.score == 0 ? st.scoreless + 1 : 0;
+        next.toMove = 1 - st.toMove;
+        return next;
+    }
+
+    // Value for the side to move of a non-terminal state: both sides play their
+    // highest-key placement to the end.
+    double greedy(EgState st) {
+        ++greedyCalls;
+        double total = 0, sign = 1;
+        for (int ply = 0; ply < 40; ++ply) {
+            ++nodes;
+            int mine = st.rack[st.toMove].score(), theirs = st.rack[1 - st.toMove].score();
+            const auto& list = children(st);
+            if (list.empty() || st.scoreless + 1 >= 6) {   // pass (or forced end)
+                if (st.scoreless + 1 >= 6) return total + sign * (theirs - mine);
+                st.scoreless += 1; st.toMove = 1 - st.toMove; sign = -sign; continue;
+            }
+            const Child best = list.front();
+            if (best.out) return total + sign * (best.move.score + 2.0 * theirs);
+            total += sign * best.move.score;
+            st = play(st, best.move);
+            if (st.scoreless >= 6)
+                return total + sign * (st.rack[st.toMove].score() - st.rack[1 - st.toMove].score());
+            sign = -sign;
+        }
+        return total;
+    }
+
+    double search(const EgState& st, int depth, double alpha, double beta, Quackle::Move* bestOut) {
+        ++nodes;
+        if (budget > 0 && nodes > budget) aborted = true;
+        int mine = st.rack[st.toMove].score(), theirs = st.rack[1 - st.toMove].score();
+        if (aborted) return 0;
+        if (depth == 0) return greedy(st);
+        std::string key = stateKey(st);
+        int hint = -2;
+        double origAlpha = alpha;
+        auto entry = table.find(key);
+        if (entry != table.end()) {
+            hint = entry->second.bestIdx;
+            if (!bestOut && entry->second.depth >= depth) {
+                const Entry& e = entry->second;
+                if (e.flag == 0) return e.value;
+                if (e.flag == 1) alpha = std::max(alpha, e.value);
+                if (e.flag == 2) beta = std::min(beta, e.value);
+                if (alpha >= beta) return e.value;
+            }
+        }
+        const auto& all = children(st);
+        // order: the table's best first, then every out-play, then by key, capped at width
+        std::vector<int> order;
+        int n = static_cast<int>(all.size());
+        if (hint >= 0 && hint < n) order.push_back(hint);
+        for (int i = 0; i < n; ++i) if (all[i].out && i != hint) order.push_back(i);
+        int outs = static_cast<int>(order.size());
+        for (int i = 0; i < n; ++i) {
+            if (all[i].out || i == hint) continue;
+            if (static_cast<int>(order.size()) >= std::max(width, outs)) { ++truncations; break; }
+            order.push_back(i);
+        }
+        std::vector<int> tries = order;
+        tries.push_back(-1);   // the pass
+        if (hint == -1) { tries.pop_back(); tries.insert(tries.begin(), -1); }
+        double best = -1e9;
+        int bestIdx = -1;
+        for (int idx : tries) {
+            double value;
+            double a = std::max(alpha, best);
+            if (idx == -1) {
+                if (st.scoreless + 1 >= 6) {
+                    value = theirs - mine;
+                } else {
+                    EgState next = st;
+                    next.scoreless += 1;
+                    next.toMove = 1 - st.toMove;
+                    value = -search(next, depth - 1, -beta, -a, nullptr);
+                }
+            } else {
+                const Child c = all[idx];
+                if (c.out) {
+                    value = c.move.score + 2.0 * theirs;
+                } else {
+                    EgState next = play(st, c.move);
+                    if (next.scoreless >= 6)   // only a zero-score placement can get here
+                        value = c.move.score - next.rack[st.toMove].score() + theirs;
+                    else
+                        value = c.move.score - search(next, depth - 1, -beta, -a, nullptr);
+                }
+            }
+            if (aborted) return 0;
+            if (value > best) { best = value; bestIdx = idx; }
+            if (best >= beta) break;
+        }
+        int flag = best <= origAlpha ? 2 : (best >= beta ? 1 : 0);
+        table[key] = {depth, best, flag, bestIdx};
+        if (bestOut) *bestOut = bestIdx == -1 ? Quackle::Move::createPassMove() : all[bestIdx].move;
+        return best;
+    }
+};
+
+void solveEndgame(std::istream& in, std::ostream& out, Quackle::DataManager& data) {
+    std::string cells, mover, opp;
+    int scoreless, width, depth;
+    long budget;
+    if (!(in >> cells >> mover >> opp >> scoreless >> width >> depth >> budget) || cells.size() != 225
+        || mover.empty() || mover.size() > 7 || width < 1 || depth < 1 || scoreless < 0 || scoreless > 5)
+        throw std::runtime_error("SOLVE needs <cells> <rack> <opp rack|-> <scoreless> <width> <depth> <nodes>");
+    if (opp == "-") opp.clear();
+    auto* alphabet = data.alphabetParameters();
+    Quackle::Board board;
+    board.prepareEmptyBoard();
+    for (int i = 0; i < 225; ++i) {
+        if (cells[i] == '.') continue;
+        board.makeMove(Quackle::Move::createPlaceMove(
+            i / 15, i % 15, true, alphabet->encode(std::string(1, cells[i]))));
+    }
+    Quackle::PlayerList players;
+    players.push_back(Quackle::Player("A", Quackle::Player::ComputerPlayerType, 1));
+    players.push_back(Quackle::Player("B", Quackle::Player::HumanPlayerType, 2));
+    Quackle::GamePosition position(players);
+    position.incrementTurn();
+    if (!position.setCurrentPlayer(1)) throw std::runtime_error("Cannot set player");
+    position.setBoard(board);
+    Quackle::Bag bag;
+    bag.clear();
+    position.setBag(bag);
+    position.setCurrentPlayerRack(Quackle::Rack(alphabet->encode(mover)), false);
+    position.ensureBoardIsPreparedForAnalysis();
+    EgSolver solver{data, position};
+    solver.width = width;
+    EgState root;
+    root.board = position.board();
+    root.rack[0] = Quackle::Rack(alphabet->encode(mover));
+    root.rack[1] = Quackle::Rack(opp.empty() ? Quackle::LetterString() : alphabet->encode(opp));
+    root.toMove = 0;
+    root.scoreless = scoreless;
+    Quackle::Move best = Quackle::Move::createPassMove();
+    double value = 0;
+    int reached = 0;
+    bool exact = false;
+    for (int d = 1; d <= depth; ++d) {
+        solver.budget = d == 1 ? 0 : budget;   // depth 1 always completes
+        solver.aborted = false;
+        solver.greedyCalls = solver.truncations = 0;
+        Quackle::Move move;
+        double v = solver.search(root, d, -1e9, 1e9, &move);
+        if (solver.aborted) break;
+        best = move; value = v; reached = d;
+        // no horizon and no pruned width anywhere: the true minimax value
+        if (solver.greedyCalls == 0 && solver.truncations == 0) { exact = true; break; }
+    }
+    out << "BEST " << value << " " << reached << " " << solver.nodes << " " << (exact ? 1 : 0) << "\n";
+    if (best.action == Quackle::Move::Place) {
+        Quackle::MoveList single;
+        single.push_back(best);
+        std::ostringstream one;
+        writeAllPlacements(one, data, root.board, single);
+        std::string text = one.str();
+        out << text.substr(text.find('\n') + 1);
+    } else {
+        out << "P\n";
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -468,6 +714,11 @@ int main(int argc, char* argv[]) {
             if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
             std::istringstream in(line);
             try {
+                if (line.rfind("SOLVE ", 0) == 0) {
+                    std::string tag;
+                    in >> tag;
+                    solveEndgame(in, std::cout, data);
+                } else
                 solve(in, std::cout, data, top, simSeconds, movegen);
             } catch (const std::exception& error) {
                 std::cout << "ERROR " << error.what() << "\n";

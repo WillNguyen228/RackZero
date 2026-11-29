@@ -263,6 +263,38 @@ class QuackleMoveGenerator:
             raise RuntimeError("Quackle shortlist: malformed answer")
         return tuple(moves)
 
+    def solve_endgame(self, board: np.ndarray, blanks: np.ndarray, rack_counts, opponent_counts,
+                      scoreless: int, width: int, depth: int, nodes: int):
+        """The bridge's endgame solver (bag empty, both racks known): (value, move,
+        depth reached, exact), value = final spread change from now for the side to
+        move; exact = the search reached every line's end at full width."""
+        cells = "".join("." if not board[r, c] else
+                        (ALPHABET[int(board[r, c]) - 1].lower() if blanks[r, c]
+                         else ALPHABET[int(board[r, c]) - 1])
+                        for r in range(15) for c in range(15))
+        rack = "".join(letter * int(n) for letter, n in zip(ALPHABET, rack_counts))
+        opp = "".join(letter * int(n) for letter, n in zip(ALPHABET, opponent_counts)) or "-"
+        process = self._start()
+        process.stdin.write(f"SOLVE {cells} {rack} {opp} {int(scoreless)} {int(width)} "
+                            f"{int(depth)} {int(nodes)}\n")
+        process.stdin.flush()
+        header = process.stdout.readline().split()
+        if not header or header[0] != "BEST":
+            raise RuntimeError(f"Quackle endgame solver: {' '.join(header)} {process.stdout.readline().strip()}")
+        parts = process.stdout.readline().split()
+        if parts[0] == "P":
+            move = Move()
+        else:
+            r, c, d, word, b, _ = parts
+            offsets = () if b == "-" else tuple(int(x) for x in b.split(","))
+            r, c, d = int(r), int(c), int(d)
+            if d == 1:
+                r, c, d, word, offsets = _across_if_single(board, r, c, word, offsets)
+            move = Move("place", r, c, d, word, offsets)
+        if process.stdout.readline().strip() != "END":
+            raise RuntimeError("Quackle endgame solver: malformed answer")
+        return float(header[1]), move, int(header[2]), len(header) > 4 and header[4] == "1"
+
     def close(self):
         if self._process is not None:
             try:

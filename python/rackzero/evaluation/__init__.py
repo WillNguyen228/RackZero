@@ -24,7 +24,7 @@ from rackzero.search import METHODS, Search, SearchConfig
 from rackzero.stats import mean_interval, wilson_interval
 
 
-OPPONENTS = ("random", "greedy", "heuristic", "neural", "search", "quackle", "quackle-sim")
+OPPONENTS = ("random", "greedy", "heuristic", "neural", "search", "quackle", "quackle-sim", "macondo", "macondo-sim", "magpie")
 
 
 def evaluation_search_config(search_config: SearchConfig | None, method: str | None = None):
@@ -75,9 +75,9 @@ def play_game(words, simulator, model, baseline, opponent, config, opponent_conf
                 index = (result.selected if result.selected is not None
                          else int(np.argmax(result.policy)))
                 move = result.moves[index].move
-            elif opponent in ("quackle", "quackle-sim"):
+            elif opponent in ("quackle", "quackle-sim", "macondo", "macondo-sim", "magpie"):
                 if quackle is None:
-                    raise ValueError("The quackle opponent needs a QuackleEngine")
+                    raise ValueError(f"The {opponent} opponent needs an engine")
                 move = moves[quackle.choose(info.observation, moves)].move
             elif opponent == "neural":
                 policy = baseline.predict(info, moves,
@@ -198,6 +198,12 @@ def evaluate_model(
         from rackzero.quackle import QuackleEngine, sim_seconds_from_env
         quackle = QuackleEngine(words, sim_seconds=(
             sim_seconds_from_env() if opponent == "quackle-sim" else 0))
+    elif opponent in ("macondo", "macondo-sim"):
+        from rackzero.macondo import MacondoEngine
+        quackle = MacondoEngine("simming" if opponent == "macondo-sim" else "hasty")
+    elif opponent == "magpie":
+        from rackzero.magpie import MagpieEngine
+        quackle = MagpieEngine()
     started = time.perf_counter()
     pairs = []
     try:

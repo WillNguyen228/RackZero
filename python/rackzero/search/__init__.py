@@ -68,6 +68,10 @@ class SearchConfig:
     q_sigma_a: float = 19.1
     q_sigma_b: float = 0.876
     q_win_tiebreak: float = 0.1
+    # q_leave_bonus > 0 (diagnostic): with >= 7 tiles in the bag, add
+    # q_leave_bonus * Quackle's static leave value (equity - score, points) of each
+    # candidate's kept tiles to its Q score in points.
+    q_leave_bonus: float = 0.0
     # Late-game search (off by default). endgame_playout: with the bag empty the
     # position is exact (the opponent's rack is the unseen tiles), so every
     # candidate is played out to the end (at most endgame_plies plies) with both
@@ -107,6 +111,25 @@ class SearchConfig:
     # tiles is drawn first is averaged over two random draw orders (unbiased, not
     # enumerated: the Java engine shuffles the bag from a seed).
     peg_max_bag: int = 1
+    # peg_sample_bag > peg_max_bag extends the solver to peg_max_bag < bag <=
+    # peg_sample_bag by sampling: peg_samples bag contents (uniform splits of the
+    # unseen tiles, which fixes the opponent's rack), the same samples and draw
+    # orders for every candidate; play continues by the Q agent to the end.
+    peg_sample_bag: int = 0
+    # endgame_solver: with the bag empty (and inside the 1-tile pre-endgame, once our
+    # move empties the bag) use the C++ alpha-beta endgame solver instead of the
+    # Q-agent playouts: solver_width moves per node (all out-plays kept) plus the
+    # pass, iterative deepening to solver_depth plies within solver_nodes nodes,
+    # greedy play beyond the horizon.
+    endgame_solver: bool = False
+    solver_width: int = 12
+    solver_depth: int = 6
+    solver_nodes: int = 20000
+    # cheaper solves inside the 1-tile pre-endgame (one per candidate per bag tile)
+    peg_solver_width: int = 8
+    peg_solver_depth: int = 4
+    peg_solver_nodes: int = 3000
+    peg_samples: int = 32
     # Opponent-rack inference: weight belief particles by "players keep good
     # tiles" (rackzero.belief.LeaveLikelihood) with this strength in 1/points;
     # 0 = every tile-consistent rack equally likely (the original).
@@ -148,7 +171,7 @@ class SearchConfig:
         if (isinstance(self.crn_plies, bool) or not isinstance(self.crn_plies, int)
                 or self.crn_plies < 1):
             raise ValueError("crn_plies must be an integer >= 1")
-        for name in ("q_prior_weight", "q_temperature"):
+        for name in ("q_prior_weight", "q_temperature", "q_leave_bonus"):
             value = getattr(self, name)
             if (isinstance(value, bool) or not isinstance(value, (int, float))
                     or not math.isfinite(value) or value < 0):
@@ -174,9 +197,16 @@ class SearchConfig:
         if (isinstance(self.crn_shrink_tau, bool) or not isinstance(self.crn_shrink_tau, (int, float))
                 or not math.isfinite(self.crn_shrink_tau) or self.crn_shrink_tau < 0):
             raise ValueError("crn_shrink_tau must be finite and nonnegative")
+        if not isinstance(self.endgame_solver, bool):
+            raise ValueError("endgame_solver must be true or false")
+        for name in ("solver_width", "solver_depth", "solver_nodes", "peg_solver_width",
+                     "peg_solver_depth", "peg_solver_nodes"):
+            if getattr(self, name) < 1:
+                raise ValueError(f"{name} must be >= 1")
         if not isinstance(self.peg_one, bool):
             raise ValueError("peg_one must be true or false")
-        for name, low in (("peg_candidates", 1), ("peg_replies", 1), ("peg_max_bag", 1)):
+        for name, low in (("peg_candidates", 1), ("peg_replies", 1), ("peg_max_bag", 1),
+                          ("peg_sample_bag", 0), ("peg_samples", 1)):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < low:
                 raise ValueError(f"{name} must be an integer >= {low}")
@@ -560,6 +590,54 @@ class Search:
         scores = world.observation["scores"]
         return float(scores[root] - scores[1 - root])
 
+    def _peg_lockstep(self, info, moves, root, candidates, worlds) -> np.ndarray:
+        """Final spreads [world, candidate] of the pre-endgame rollouts (root move, the
+        opponent's worst-for-us of its peg_replies best replies, then the Q agent for
+        both sides to the end), all advanced together with batched network calls.
+        ``worlds``: (opponent rack counts, seed) pairs, shared by every candidate."""
+        import copy
+        c = self.config
+
+        def scores(states):
+            infos = [st.information() for st in states]
+            lists = [self._legal_shortlist(st, r, inf) for st, r, inf in
+                     zip(states, [rngs[k] for k in keys], infos)]
+            out = []
+            for (prior, q), replies in zip(self.model.predict_q_many(list(zip(infos, lists))), lists):
+                q = np.asarray(q, dtype=np.float64)
+                out.append((replies, c.q_prior_weight * np.log(np.maximum(
+                    np.asarray(prior, dtype=np.float64), 1e-12)) + 100 * q / c.q_temperature))
+            return out
+
+        state, rngs = {}, {}
+        for w, (opp, seed) in enumerate(worlds):
+            world = self.simulator.determinize(info, opp)
+            for col, i in enumerate(candidates):
+                rng = np.random.default_rng(seed)
+                state[(w, col, -1)] = self.simulator.step(world, moves[i].move, rng)
+                rngs[(w, col, -1)] = rng
+        keys = [k for k, st in state.items() if not st.terminal]
+        if keys:
+            for key, (replies, score) in zip(keys, scores([state[k] for k in keys])):
+                w, col, _ = key
+                for r, j in enumerate(np.argsort(-score, kind="stable")[:c.peg_replies]):
+                    rng = copy.deepcopy(rngs[key])
+                    state[(w, col, r)] = self.simulator.step(state[key], replies[j].move, rng)
+                    rngs[(w, col, r)] = rng
+                del state[key], rngs[key]
+        for _ in range(c.endgame_plies):
+            keys = [k for k, st in state.items() if not st.terminal]
+            if not keys:
+                break
+            for key, (replies, score) in zip(keys, scores([state[k] for k in keys])):
+                state[key] = self.simulator.step(state[key], replies[int(np.argmax(score))].move,
+                                                 rngs[key])
+        out = np.full((len(worlds), len(candidates)), np.inf)
+        for (w, col, _), st in state.items():
+            sc = st.observation["scores"]
+            out[w, col] = min(out[w, col], float(sc[root] - sc[1 - root]))
+        return out
+
     def _peg_one(self, info, moves, mean, root) -> SearchResult:
         """One tile in the bag: average every candidate's exact endgame outcome over
         the possible last tiles (see SearchConfig.peg_one)."""
@@ -576,7 +654,14 @@ class Search:
         types = np.flatnonzero(unseen)
         total = comb(int(unseen.sum()), size)
         worlds = []   # (bag counts, probability, draw-order seeds)
-        for chosen in combinations_with_replacement(types.tolist(), size):
+        if size > c.peg_max_bag:   # sampled: common bag contents and draw orders
+            pool = np.repeat(np.arange(27), unseen)
+            sampler = np.random.default_rng(int(self.rng.integers(0, 2**63 - 1)))
+            for k in range(c.peg_samples):
+                bag = np.bincount(sampler.permutation(pool)[:size], minlength=27)
+                worlds.append((bag, 1.0 / c.peg_samples, (int(sampler.integers(0, 2**31)),)))
+        for chosen in (() if size > c.peg_max_bag
+                       else combinations_with_replacement(types.tolist(), size)):
             bag = np.bincount(chosen, minlength=27)
             if np.any(bag > unseen):
                 continue
@@ -585,7 +670,13 @@ class Search:
         tiles = np.flatnonzero(unseen)   # number of bag worlds, reported as visits
         win = np.zeros(len(moves))
         finals = np.zeros(len(moves))
-        for i in candidates:
+        if size > c.peg_max_bag:   # sampled: every rollout advanced together, batched
+            outcome = self._peg_lockstep(info, moves, root, candidates,
+                                         [(unseen - bag, seeds[0]) for bag, _, seeds in worlds])
+            for col, i in enumerate(candidates):
+                finals[i] = outcome[:, col].mean()
+                win[i] = ((outcome[:, col] > 0) + 0.5 * (outcome[:, col] == 0)).mean()
+        for i in (candidates if size <= c.peg_max_bag else ()):
             for bag, weight, seeds in worlds:
                 world = self.simulator.determinize(info, unseen - bag)
                 for seed in seeds:   # two random draw orders of two different tiles
@@ -593,6 +684,11 @@ class Search:
                     after = self.simulator.step(world, moves[i].move, rng)
                     if after.terminal:
                         final = self._playout(after, root, rng)
+                    elif c.endgame_solver and int(after.observation["bag_size"]) == 0:
+                        value, _, _, _ = self.simulator.solve_endgame(
+                            after, c.peg_solver_width, c.peg_solver_depth, c.peg_solver_nodes)
+                        sc = after.observation["scores"]
+                        final = float(sc[root] - sc[1 - root]) - value
                     else:
                         reply_info = after.information()
                         replies = self._legal_shortlist(after, rng, reply_info)
@@ -626,6 +722,24 @@ class Search:
         world = self.simulator.determinize(info, belief.sample())
         obs = info.observation
         spread = float(obs["scores"][root] - obs["scores"][1 - root])
+        if c.endgame_solver:
+            value, best, _, _ = self.simulator.solve_endgame(world, c.solver_width, c.solver_depth,
+                                                          c.solver_nodes)
+            found = [i for i, m in enumerate(moves) if m.move == best]
+            if found:
+                selected = found[0]
+            else:
+                moves = tuple(moves) + (ScoredMove(best, 0),)
+                selected = len(moves) - 1
+            _, root_q = self._q_pick(info, moves)
+            q = np.asarray(root_q, dtype=np.float64).copy()
+            q[selected] = value / 100
+            policy = np.zeros(len(moves))
+            policy[selected] = 1.0
+            win = np.full(len(moves), 0.0)
+            win[selected] = float(spread + value > 0) + 0.5 * float(spread + value == 0)
+            return SearchResult(moves, policy, np.ones(len(moves), dtype=np.int64),
+                                float(np.clip(value / 100, -1, 1)), 0, selected, q, win)
         finals = np.empty(len(moves))
         rng = np.random.default_rng(0)   # nothing is drawn with the bag empty
         for i, move in enumerate(moves):
@@ -804,6 +918,9 @@ class Search:
             score = log_prior + (points + c.q_win_tiebreak * 100 * q) / c.q_temperature
         else:
             score = log_prior + 100 * q / c.q_temperature
+        if c.q_leave_bonus > 0 and int(info.observation["bag_size"]) >= 7:
+            score = score + c.q_leave_bonus * self.simulator.leave_values(
+                info.observation, moves) / c.q_temperature
         policy = np.exp(score - score.max())
         selected = int(np.argmax(score))
         return SearchResult(moves, policy / policy.sum(), np.zeros(len(moves), dtype=np.int64),
@@ -833,7 +950,8 @@ class Search:
         bag = int(info.observation["bag_size"])
         if config.endgame_playout and bag == 0 and len(moves) > 1 and self.model is not None:
             return self._endgame(info, moves, belief, root)
-        if (config.peg_one and 1 <= bag <= config.peg_max_bag and len(moves) > 1
+        if (config.peg_one and 1 <= bag <= max(config.peg_max_bag, config.peg_sample_bag)
+                and len(moves) > 1
                 and self.model is not None):
             return self._peg_one(info, moves, mean, root)
         if config.root_selection == "q":
