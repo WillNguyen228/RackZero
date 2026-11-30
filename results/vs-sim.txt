@@ -19,3 +19,5 @@ td4-it85 endgame + peg + LEAVE 0.5 vs static seed40000                 ismcts vs
 td4-it85 endgame + peg + LEAVE 1.0 vs static seed40000                 ismcts vs quackle   win 0.544 [0.523, 0.566]  margin +9.9 [+5.5, +14.3]  n=2000 len=23.6 (0.6s/game)
 td4-it85 endgame + peg + LEAVE 0.5 vs quackle-sim 20s seed50000                 ismcts vs quackle-sim win 0.458 [0.443, 0.473]  margin -0.5 [-3.6, +2.6]  n=4000 len=23.5 (1.5s/game)
 td4-it85 endgame + peg vs MACONDO static seed50000                 ismcts vs macondo   win 0.505 [0.483, 0.527]  margin -1.0 [-5.3, +3.2]  n=2000 len=23.0 (0.5s/game)
+td4-it85 endgame + peg vs MACONDO-SIM seed50000                 ismcts vs macondo-sim win 0.399 [0.369, 0.430]  margin -15.5 [-21.7, -9.3]  n=1000 len=23.5 (77.7s/game)
+td4-it85 endgame + peg vs MAGPIE 10s seed50000                 ismcts vs magpie    win 0.424 [0.394, 0.455]  margin -12.0 [-18.1, -6.0]  n=1000 len=23.8 (10.4s/game)
